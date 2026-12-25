@@ -39,6 +39,18 @@ owner's private Synexia workspace. This repository's own rules, licences and his
 never rebase or force-push the default branch; licensing is the owner's call. Policy record only:
 not evidence that any code here has been processed or verified.
 
+## Fix bugs from the log (owner, 2026-12-25)
+<!-- MOP-LOG-FIRST-FIX-2026-12-25-1 -->
+Bugs are fixed with the same drill-down logging that scaffolds new code. Reproduce the failure
+(red) on the pinned revision in a scratch copy. Add test-only debug probes, log lines at the failing
+unit's boundaries: entry, exit, each branch, each input and output, each dependency call. Rerun
+only the failing case and summarize its log cheapest first. Fix at the first divergence, the first
+logged line that breaks the contract: in the owning recipe or unit, entering the source only
+through a recipe, with a test that fails before the fix and passes after. Keep the log and its
+summary as evidence; remove the debug-only lines before review. A log line never changes behavior.
+Unresolved stubs HOLD, never fake success. Full rule: owner invariant SYNEXIA-LDD-1,
+sections 11 and 12, kept with the invariants above.
+
 # AGENTS.md for Apache Solr
 
 While README.md and CONTRIBUTING.md are mainly written for humans, this file is a condensed knowledge base for LLM coding agents on the Solr codebase. See https://agents.md for more info and how to make various coding assistants consume this file. Also see `dev-docs/how-to-contribute.adoc` for some guidelines when using genAI to contribute to Solr.
