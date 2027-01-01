@@ -51,7 +51,6 @@ import org.apache.solr.client.solrj.request.UpdateRequest;
 import org.apache.solr.client.solrj.request.V2Request;
 import org.apache.solr.client.solrj.response.QueryResponse;
 import org.apache.solr.client.solrj.response.RequestStatusState;
-import org.apache.solr.client.solrj.response.SolrPingResponse;
 import org.apache.solr.client.solrj.response.UpdateResponse;
 import org.apache.solr.cloud.AbstractFullDistribZkTestBase;
 import org.apache.solr.cloud.SolrCloudTestCase;
@@ -70,16 +69,19 @@ import org.apache.solr.common.cloud.ZkStateReader;
 import org.apache.solr.common.params.CommonParams;
 import org.apache.solr.common.params.ModifiableSolrParams;
 import org.apache.solr.common.params.ShardParams;
+import org.apache.solr.common.params.SolrParams;
 import org.apache.solr.common.params.UpdateParams;
 import org.apache.solr.common.util.IOUtils;
 import org.apache.solr.common.util.NamedList;
 import org.apache.solr.common.util.SimpleOrderedMap;
 import org.apache.solr.common.util.URLUtil;
+import org.apache.solr.core.SolrCore;
 import org.apache.solr.embedded.JettySolrRunner;
 import org.apache.solr.handler.admin.CollectionsHandler;
 import org.apache.solr.handler.admin.ConfigSetsHandler;
 import org.apache.solr.handler.admin.CoreAdminHandler;
 import org.apache.solr.servlet.HttpSolrCall;
+import org.apache.solr.servlet.SolrRequestParsers;
 import org.apache.solr.util.LogLevel;
 import org.apache.solr.util.LogListener;
 import org.apache.solr.util.SolrJMetricTestUtils;
@@ -354,6 +356,129 @@ public class CloudHttp2SolrClientTest extends SolrCloudTestCase {
     CollectionAdminRequest.deleteCollection(collectionName).process(cluster.getSolrClient());
   }
 
+  @Test
+  @LogLevel("org.apache.solr.servlet.HttpSolrCall=DEBUG")
+  public void testHttpCspAliasPerf() throws Exception {
+    // Like testHttpCspPerf, but through an alias: once the alias and its collection are cached,
+    // requests should not send CLUSTERSTATUS or LISTALIASES.
+    String collectionName = "HTTPCSPALIASTEST";
+    String aliasName = collectionName + "_alias";
+    CollectionAdminRequest.createCollection(collectionName, "conf", 2, 1)
+        .process(cluster.getSolrClient());
+    cluster.waitForActiveCollection(collectionName, 2, 2);
+    CollectionAdminRequest.createAlias(aliasName, collectionName).process(cluster.getSolrClient());
+
+    try (LogListener adminLogs = LogListener.info(HttpSolrCall.class).substring("[admin]");
+        CloudSolrClient solrClient = createHttpCSPBasedCloudSolrClient()) {
+      solrClient.getClusterStateProvider().getLiveNodes(); // talks to Solr
+      assertEquals(List.of("CLUSTERSTATUS liveNodes"), pollAdminRequests(adminLogs));
+
+      // The first request learns the alias and the collection's state
+      solrClient.add(aliasName, new SolrInputDocument("id", "1", "title_s", "my doc"));
+      assertEquals(
+          List.of(
+              "CLUSTERSTATUS collection=" + aliasName,
+              "LISTALIASES",
+              "CLUSTERSTATUS collection=" + collectionName),
+          pollAdminRequests(adminLogs));
+
+      solrClient.commit(aliasName);
+      assertEquals(List.of(), pollAdminRequests(adminLogs));
+
+      for (int i = 0; i < 3; i++) {
+        assertEquals(1, solrClient.query(aliasName, params("q", "*:*")).getResults().getNumFound());
+        assertEquals(List.of(), pollAdminRequests(adminLogs));
+      }
+    } finally {
+      CollectionAdminRequest.deleteAlias(aliasName).process(cluster.getSolrClient());
+      CollectionAdminRequest.deleteCollection(collectionName).process(cluster.getSolrClient());
+    }
+  }
+
+  @Test
+  public void testHttpCspSearchByCollection() throws Exception {
+    // The first search fetches the collection's state; later searches send only the /select.
+    String collectionName = "HTTPCSPSEARCHTEST";
+    CollectionAdminRequest.createCollection(collectionName, "conf", 1, 1)
+        .process(cluster.getSolrClient());
+    cluster.waitForActiveCollection(collectionName, 1, 1);
+    try {
+      assertSearchRequests(
+          collectionName,
+          List.of("CLUSTERSTATUS liveNodes", "CLUSTERSTATUS collection=" + collectionName));
+    } finally {
+      CollectionAdminRequest.deleteCollection(collectionName).process(cluster.getSolrClient());
+    }
+  }
+
+  @Test
+  public void testHttpCspSearchThroughAlias() throws Exception {
+    // The first search learns the alias and the collection's state; later searches send only the
+    // /select, as for a search by collection name.
+    String collectionName = "HTTPCSPALIASSEARCHTEST";
+    String aliasName = collectionName + "_alias";
+    CollectionAdminRequest.createCollection(collectionName, "conf", 1, 1)
+        .process(cluster.getSolrClient());
+    cluster.waitForActiveCollection(collectionName, 1, 1);
+    CollectionAdminRequest.createAlias(aliasName, collectionName).process(cluster.getSolrClient());
+    try {
+      assertSearchRequests(
+          aliasName,
+          List.of(
+              "CLUSTERSTATUS liveNodes",
+              "CLUSTERSTATUS collection=" + aliasName,
+              "LISTALIASES",
+              "CLUSTERSTATUS collection=" + collectionName));
+    } finally {
+      CollectionAdminRequest.deleteAlias(aliasName).process(cluster.getSolrClient());
+      CollectionAdminRequest.deleteCollection(collectionName).process(cluster.getSolrClient());
+    }
+  }
+
+  /**
+   * Searches {@code name} three times with a new client: the first search sends {@code
+   * firstSearchLookups} and one /select, later searches only one /select. The collection must have
+   * one shard, so that a search logs a single /select.
+   */
+  private void assertSearchRequests(String name, List<String> firstSearchLookups) throws Exception {
+    try (LogListener adminLogs = LogListener.info(HttpSolrCall.class).substring("[admin]");
+        LogListener searchLogs =
+            LogListener.info(SolrCore.class.getName() + ".Request").substring("path=/select");
+        CloudSolrClient solrClient = createHttpCSPBasedCloudSolrClient()) {
+      for (int i = 1; i <= 3; i++) {
+        solrClient.query(name, params("q", "*:*"));
+        assertEquals(
+            "admin requests of search " + i,
+            i == 1 ? firstSearchLookups : List.of(),
+            pollAdminRequests(adminLogs));
+        assertNotNull("no /select logged for search " + i, searchLogs.pollMessage());
+        assertNull("more than one /select logged for search " + i, searchLogs.pollMessage());
+      }
+    }
+  }
+
+  /**
+   * Polls the logged admin requests, each as its action and what it asks for, e.g. {@code
+   * CLUSTERSTATUS collection=foo}.
+   */
+  private static List<String> pollAdminRequests(LogListener adminLogs) {
+    List<String> requests = new ArrayList<>();
+    for (String msg = adminLogs.pollMessage(); msg != null; msg = adminLogs.pollMessage()) {
+      int start = msg.indexOf("params={") + "params={".length();
+      SolrParams params =
+          SolrRequestParsers.parseQueryString(msg.substring(start, msg.indexOf('}', start)));
+      StringBuilder request = new StringBuilder(params.get(CommonParams.ACTION));
+      if (params.getBool("liveNodes", false)) {
+        request.append(" liveNodes");
+      }
+      if (params.get("collection") != null) {
+        request.append(" collection=").append(params.get("collection"));
+      }
+      requests.add(request.toString());
+    }
+    return requests;
+  }
+
   private CloudSolrClient createHttpCSPBasedCloudSolrClient() {
     final List<String> solrUrls = new ArrayList<>();
     solrUrls.add(cluster.getJettySolrRunner(0).getBaseUrl().toString());
@@ -389,7 +514,8 @@ public class CloudHttp2SolrClientTest extends SolrCloudTestCase {
     CollectionAdminRequest.createCollection(collection, "conf", 2, 1).process(client);
     cluster.waitForActiveCollection(collection, 2, 2);
 
-    DocCollection col = client.getClusterState().getCollection(collection);
+    DocCollection col =
+        client.getClusterStateProvider().getClusterState().getCollection(collection);
     String shard1Url = col.getSlice("shard1").getLeader().getCoreUrl();
     String shard2Url = col.getSlice("shard2").getLeader().getCoreUrl();
     NamedList<NamedList<?>> routeResponses = new NamedList<>();
@@ -482,7 +608,7 @@ public class CloudHttp2SolrClientTest extends SolrCloudTestCase {
     // Test that queries with _route_ params are routed by the client
 
     // Track request counts on each node before query calls
-    ClusterState clusterState = cluster.getSolrClient().getClusterState();
+    ClusterState clusterState = cluster.getSolrClient().getClusterStateProvider().getClusterState();
     DocCollection col = clusterState.getCollection("routing_collection");
     Map<String, Double> requestCountsMap = new HashMap<>();
     for (Slice slice : col.getSlices()) {
@@ -853,7 +979,12 @@ public class CloudHttp2SolrClientTest extends SolrCloudTestCase {
         .process(cluster.getSolrClient());
     cluster.waitForActiveCollection(COLLECTION, 2, 2);
 
-    DocCollection coll = cluster.getSolrClient().getClusterState().getCollection(COLLECTION);
+    DocCollection coll =
+        cluster
+            .getSolrClient()
+            .getClusterStateProvider()
+            .getClusterState()
+            .getCollection(COLLECTION);
     Replica r = coll.getSlices().iterator().next().getReplicas().iterator().next();
 
     SolrQuery q = new SolrQuery().setQuery("*:*");
@@ -896,7 +1027,8 @@ public class CloudHttp2SolrClientTest extends SolrCloudTestCase {
       }
     }
     String theNode = null;
-    Set<String> liveNodes = cluster.getSolrClient().getClusterState().getLiveNodes();
+    Set<String> liveNodes =
+        cluster.getSolrClient().getClusterStateProvider().getClusterState().getLiveNodes();
     for (String s : liveNodes) {
       String n = cluster.getZkStateReader().getBaseUrlForNodeName(s);
       if (!allNodesOfColl.contains(n)) {
@@ -1069,7 +1201,12 @@ public class CloudHttp2SolrClientTest extends SolrCloudTestCase {
 
     // determine the coreNodeName of only current replica
     Collection<Slice> slices =
-        cluster.getSolrClient().getClusterState().getCollection(COL).getSlices();
+        cluster
+            .getSolrClient()
+            .getClusterStateProvider()
+            .getClusterState()
+            .getCollection(COL)
+            .getSlices();
     assertEquals(1, slices.size()); // sanity check
     Slice slice = slices.iterator().next();
     assertEquals(1, slice.getReplicas().size()); // sanity check
@@ -1125,7 +1262,12 @@ public class CloudHttp2SolrClientTest extends SolrCloudTestCase {
 
   /** Asserts that each doc is on the leader of the shard it routes to, querying that core alone. */
   private static void assertDocsOnShardLeaders(String collection, String... ids) throws Exception {
-    DocCollection col = cluster.getSolrClient().getClusterState().getCollection(collection);
+    DocCollection col =
+        cluster
+            .getSolrClient()
+            .getClusterStateProvider()
+            .getClusterState()
+            .getCollection(collection);
     for (String id : ids) {
       String coreUrl =
           col.getRouter().getTargetSlice(id, null, null, null, col).getLeader().getCoreUrl();
@@ -1144,7 +1286,11 @@ public class CloudHttp2SolrClientTest extends SolrCloudTestCase {
     NamedList<?> rfByRoute = (NamedList<?>) header.get(CloudSolrClient.REPFACT_BY_ROUTE);
     assertNotNull("no per-route rf in " + header, rfByRoute);
     DocCollection col =
-        cluster.getSolrClient().getClusterState().getCollection("routing_collection");
+        cluster
+            .getSolrClient()
+            .getClusterStateProvider()
+            .getClusterState()
+            .getCollection("routing_collection");
     Set<String> leaderUrls = new HashSet<>();
     for (Slice slice : col.getSlices()) {
       leaderUrls.add(slice.getLeader().getCoreUrl());
@@ -1262,19 +1408,6 @@ public class CloudHttp2SolrClientTest extends SolrCloudTestCase {
     }
   }
 
-  @Test
-  public void testPing() throws Exception {
-    final String testCollection = "ping_test";
-    CollectionAdminRequest.createCollection(testCollection, "conf", 2, 1)
-        .process(cluster.getSolrClient());
-    cluster.waitForActiveCollection(testCollection, 2, 2);
-    final SolrClient clientUnderTest = getRandomClient();
-
-    final SolrPingResponse response = clientUnderTest.ping(testCollection);
-
-    assertEquals("This should be OK", 0, response.getStatus());
-  }
-
   public void testPerReplicaStateCollection() throws Exception {
     String collection = getSaferTestName();
 
@@ -1290,7 +1423,7 @@ public class CloudHttp2SolrClientTest extends SolrCloudTestCase {
         .process(cluster.getSolrClient());
     cluster.waitForActiveCollection(testCollection, 2, 4);
     final SolrClient clientUnderTest = getRandomClient();
-    final SolrPingResponse response = clientUnderTest.ping(testCollection);
+    final QueryResponse response = clientUnderTest.query(testCollection, new SolrQuery("*:*"));
     assertEquals("This should be OK", 0, response.getStatus());
 
     DocCollection c = cluster.getZkStateReader().getCollection(testCollection);
